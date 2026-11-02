@@ -353,7 +353,26 @@
 
   // ================================================================ data loading
   // A station series: t = day numbers, v = levels (m), p = provisional flags
+  // Real-time sensors sometimes send garbage (Muriel Lake read 913.5 m on 2026-10-30 instead of
+  // 555.79 m). Provisional readings or days further than this from their neighbours are dropped.
+  // Kept loose because other stations can be rivers, which can genuinely rise fast.
+  const SPIKE_M = 5;
+  const med = (a) => { const s = [...a].sort((x, y) => x - y), k = s.length >> 1; return s.length % 2 ? s[k] : (s[k - 1] + s[k]) / 2; };
   function makeSeries(meta, t, v, p) {
+    const keep = [];
+    const prov = [];
+    for (let i = 0; i < t.length; i++) if (p[i]) prov.push(i);
+    const bad = new Set();
+    prov.forEach((i, k) => {
+      const near = [];
+      for (let j = Math.max(0, k - 3); j <= Math.min(prov.length - 1, k + 3); j++) if (j !== k) near.push(v[prov[j]]);
+      if (near.length && Math.abs(v[i] - med(near)) > SPIKE_M) bad.add(i);
+    });
+    if (bad.size) {
+      console.warn(`Dropped ${bad.size} provisional day(s) as sensor spikes:`, [...bad].map((i) => `${iso(t[i])} ${v[i]}`));
+      for (let i = 0; i < t.length; i++) if (!bad.has(i)) keep.push(i);
+      t = Float64Array.from(keep, (i) => t[i]); v = Float64Array.from(keep, (i) => v[i]); p = Uint8Array.from(keep, (i) => p[i]);
+    }
     return Object.assign({ t, v, p, first: t[0], last: t[t.length - 1] }, meta);
   }
 
@@ -425,14 +444,18 @@
       const rt = await pagedCsv("hydrometric-realtime", { STATION_NUMBER: code, sortby: "DATETIME", properties: "DATETIME,LEVEL" }, 2);
       const ti = rt.head.indexOf("DATETIME"), vi = rt.head.indexOf("LEVEL");
       const off = Math.round(-meta.lon / 15) / 24;   // standard-time offset from UTC, in days
-      const sums = new Map();
+      const readings = new Map();
       for (const r of rt.rows) {
         const lv = parseFloat(r[vi]); if (!r[ti] || isNaN(lv)) continue;
         const day = Math.floor(Date.parse(r[ti]) / DAY - off);
-        const s = sums.get(day) || [0, 0]; s[0] += lv; s[1] += 1; sums.set(day, s);
+        if (!readings.has(day)) readings.set(day, []);
+        readings.get(day).push(lv);
       }
-      for (const [day, [sum, n]] of sums) {
-        if (!byDay.has(day)) { byDay.set(day, [sum / n, 1]); rtFrom = rtFrom == null ? day : Math.min(rtFrom, day); }
+      for (const [day, vals] of readings) {
+        if (byDay.has(day)) continue;
+        const mid = med(vals), good = vals.filter((x) => Math.abs(x - mid) <= SPIKE_M);
+        byDay.set(day, [good.reduce((a, b) => a + b, 0) / good.length, 1]);
+        rtFrom = rtFrom == null ? day : Math.min(rtFrom, day);
       }
     } catch (e) { console.warn("real-time", e); }
     if (!byDay.size) throw new Error(`No water level records for ${code}. It may only measure river flow.`);

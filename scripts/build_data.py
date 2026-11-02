@@ -53,6 +53,10 @@ XLSX = OUT.with_name("muriel-lake-water-levels.xlsx")
 STATIONS_OUT = OUT.with_name("stations.json")
 LAT, LON = 54.1446, -110.7440
 IN_PER_M = 100 / 2.54
+# Real-time sensors sometimes send garbage (e.g. 913.5 m on 2026-10-30, when the lake sat at
+# 555.79 m). A lake doesn't move this much in a day, so anything further than this from its
+# neighbours is treated as a sensor error and dropped.
+SPIKE_M = 0.5
 
 
 def fetch(url, params, tries=4):
@@ -97,7 +101,7 @@ def fetch_hydat():
 
 def fetch_realtime(today):
     """Provisional readings averaged to local-standard-time days: {date: level_m}."""
-    sums, counts = {}, {}
+    readings = {}
     first_of_month = today.replace(day=1)
     for k in range(REALTIME_MONTHS):
         y, m = first_of_month.year, first_of_month.month - k
@@ -129,11 +133,32 @@ def fetch_realtime(today):
             day = (ts.replace(tzinfo=None) - LST_OFFSET).date()
             if day >= end:   # the closing reading belongs to next month's chunk
                 continue
-            sums[day] = sums.get(day, 0.0) + val
-            counts[day] = counts.get(day, 0) + 1
+            readings.setdefault(day, []).append(val)
             n += 1
         print(f"  real-time {start:%Y-%m}: {n} readings")
-    return {d: sums[d] / counts[d] for d in sums}
+    out = {}
+    for day, vals in readings.items():
+        mid = statistics.median(vals)
+        good = [v for v in vals if abs(v - mid) <= SPIKE_M]
+        if len(good) < len(vals):
+            print(f"  real-time {day}: dropped {len(vals) - len(good)} of {len(vals)} readings "
+                  f"more than {SPIKE_M} m from the day's median", file=sys.stderr)
+        out[day] = statistics.fmean(good)
+    return out
+
+
+def drop_spikes(realtime):
+    """Drop provisional days that jump away from both neighbouring days and back again."""
+    days = sorted(realtime)
+    bad = []
+    for i, d in enumerate(days):
+        near = [realtime[days[j]] for j in range(max(0, i - 3), min(len(days), i + 4)) if j != i]
+        if near and abs(realtime[d] - statistics.median(near)) > SPIKE_M:
+            bad.append(d)
+    for d in bad:
+        print(f"  real-time {d}: dropped daily value {realtime[d]:.3f} m as a spike", file=sys.stderr)
+        del realtime[d]
+    return realtime
 
 
 def fetch_stations():
@@ -204,7 +229,7 @@ def build():
     if not hydat:
         sys.exit("No historical data came back; leaving the old data in place.")
     print("Fetching real-time data…")
-    realtime = fetch_realtime(today)
+    realtime = drop_spikes(fetch_realtime(today))
 
     dates, levels, sources = merge(hydat, realtime)
     print(f"Merged series: {len(dates)} days, {dates[0]} to {dates[-1]}")
