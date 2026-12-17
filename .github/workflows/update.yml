@@ -19,10 +19,13 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      publish: ${{ steps.data.outputs.publish != 'false' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -30,16 +33,22 @@ jobs:
         run: pip install openpyxl
 
       - name: Download and process water level data
+        id: data
         run: python scripts/build_data.py
 
-      - uses: actions/configure-pages@v5
+      # If Environment Canada's server was down, the script ends cleanly with publish=false:
+      # nothing is uploaded or deployed and the live page stays as it was.
+      - if: steps.data.outputs.publish != 'false'
+        uses: actions/configure-pages@v5
 
-      - uses: actions/upload-pages-artifact@v3
+      - if: steps.data.outputs.publish != 'false'
+        uses: actions/upload-pages-artifact@v3
         with:
           path: site
 
   deploy:
     needs: build
+    if: needs.build.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

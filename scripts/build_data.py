@@ -25,6 +25,8 @@ Needs openpyxl for the Excel file; everything else is the standard library.
 
 import bisect
 import csv
+import http.client
+import os
 import datetime as dt
 import io
 import json
@@ -59,18 +61,35 @@ IN_PER_M = 100 / 2.54
 SPIKE_M = 0.5
 
 
-def fetch(url, params, tries=4):
+class SourceDown(Exception):
+    """A data source couldn't be reached after all retries."""
+
+
+def fetch(url, params, tries=5, timeout=60):
+    """GET a URL, retrying with growing waits (30 s, 1, 2, 4 min) so short outages ride through."""
     full = url + "?" + urllib.parse.urlencode(params, safe="[]:,", quote_via=urllib.parse.quote)
     req = urllib.request.Request(full, headers={"User-Agent": "muriel-lake-levels (github.com/jaybeehan/muriel-lake)"})
     for attempt in range(tries):
         try:
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read().decode("utf-8-sig", errors="replace")
-        except (urllib.error.URLError, TimeoutError) as e:
+        except (OSError, http.client.HTTPException) as e:   # URLError, timeouts, dropped connections
             if attempt == tries - 1:
-                raise
-            print(f"  retrying after error: {e}", file=sys.stderr)
-            time.sleep(10 * (attempt + 1))
+                raise SourceDown(f"{urllib.parse.urlsplit(url).netloc}: {e}") from e
+            wait = 30 * 2 ** attempt
+            print(f"  retrying in {wait} s after error: {e}", file=sys.stderr)
+            time.sleep(wait)
+
+
+def skip_publish(reason):
+    """Data source is down: end the run without an error and tell the workflow not to deploy.
+    The page that's already live stays up; the next scheduled run tries again."""
+    print(f"::warning::Skipping today's update, data source unavailable ({reason}). The live page is unchanged.")
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a") as f:
+            f.write("publish=false\n")
+    sys.exit(0)
 
 
 # ---------------------------------------------------------------- fetching
@@ -115,7 +134,7 @@ def fetch_realtime(today):
                 "stations[]": STATION, "parameters[]": 46,
                 "start_date": f"{start.isoformat()} 07:00:00",
                 "end_date": f"{end.isoformat()} 07:00:00",
-            })
+            }, tries=2)
         except Exception as e:  # a missing month shouldn't sink the whole run
             print(f"  real-time {start:%Y-%m}: failed ({e})", file=sys.stderr)
             continue
@@ -164,7 +183,7 @@ def drop_spikes(realtime):
 def fetch_stations():
     """All hydrometric stations: [number, name, province, lat, lon, active, real_time]."""
     text = fetch(STATIONS_URL, {"f": "csv", "limit": 20000,
-                                "properties": "STATION_NUMBER,STATION_NAME,PROV_TERR_STATE_LOC,STATUS_EN,REAL_TIME"})
+                                "properties": "STATION_NUMBER,STATION_NAME,PROV_TERR_STATE_LOC,STATUS_EN,REAL_TIME"}, tries=2)
     out = []
     for row in csv.DictReader(io.StringIO(text)):
         try:
@@ -225,7 +244,10 @@ def r(x, n=3):
 def build():
     today = (dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) - LST_OFFSET).date()
     print("Fetching approved historical data…")
-    hydat = fetch_hydat()
+    try:
+        hydat = fetch_hydat()
+    except SourceDown as e:
+        skip_publish(e)
     if not hydat:
         sys.exit("No historical data came back; leaving the old data in place.")
     print("Fetching real-time data…")
